@@ -3114,7 +3114,7 @@
 </nav>
 <div id="utilityBar">
   <div class="utility-left">
-    <div class="version-badge">v1.8.6</div>
+    <div class="version-badge">v1.8.7</div>
     <div class="settings-btn-wrap">
       <button id="settingsBtn" onclick="toggleSettingsPanel()">⚙ Settings</button>
       <div id="settingsPanel" class="settings-panel">
@@ -3429,7 +3429,7 @@
 </div>
 <script type="module">
   import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
-  import { getFirestore, collection, addDoc, query, where, getDocs, doc, setDoc, getDoc, updateDoc, deleteDoc, orderBy, limit, arrayUnion, arrayRemove, onSnapshot } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
+  import { getFirestore, collection, addDoc, query, where, getDocs, doc, setDoc, getDoc, updateDoc, deleteDoc, orderBy, limit, arrayUnion, arrayRemove, onSnapshot, runTransaction } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
 
   const firebaseConfig = {
     apiKey: "AIzaSyC6wED6bBvMNGiQFFEGHdQGSP7iKGSIdvk",
@@ -3491,6 +3491,38 @@
   window.fbGetSpreadData = async function(weekKey) {
     const snap = await getDoc(doc(db, "settings", "spreadData_" + weekKey.replace(/[^a-zA-Z0-9]/g, '_')));
     return snap.exists() ? snap.data() : null;
+  };
+
+  // ATS season records cache: { teams: {ABBR:{w,l,p}}, weeksCounted: ["1",...] }
+  window.fbGetAtsRecords = async function() {
+    const snap = await getDoc(doc(db, "settings", "atsRecords"));
+    return snap.exists() ? snap.data() : null;
+  };
+  // Adds finished weeks once (idempotent via weeksCounted); returns the merged doc
+  window.fbMergeAtsWeeks = async function(weekResults, skippedWeeks) {
+    const ref = doc(db, "settings", "atsRecords");
+    return await runTransaction(db, async function(tx) {
+      const snap = await tx.get(ref);
+      const cur = snap.exists() ? snap.data() : { teams: {}, weeksCounted: [] };
+      const teams = cur.teams || {};
+      const counted = new Set(cur.weeksCounted || []);
+      Object.keys(weekResults).forEach(function(wk) {
+        if (counted.has(wk)) return;
+        const res = weekResults[wk];
+        Object.keys(res).forEach(function(t) {
+          const r = teams[t] || { w: 0, l: 0, p: 0 };
+          teams[t] = { w: r.w + res[t].w, l: r.l + res[t].l, p: r.p + res[t].p };
+        });
+        counted.add(wk);
+      });
+      (skippedWeeks || []).forEach(function(wk) { counted.add(wk); });
+      const next = { teams: teams, weeksCounted: Array.from(counted), updatedAt: Date.now() };
+      tx.set(ref, next);
+      return next;
+    });
+  };
+  window.fbResetAtsRecords = async function() {
+    await setDoc(doc(db, "settings", "atsRecords"), { teams: {}, weeksCounted: [], updatedAt: Date.now() });
   };
 
   window.fbSaveSpreadsWeek = async function(value) {
@@ -4124,6 +4156,7 @@ async function showPage(page) {
   } else if (page === 'admin') {
     loadPendingRequests();
     loadMissingPicks();
+    loadAtsCard();
     loadAdminTeamEditor();
     const p = document.getElementById('adminPage');
     p.style.display = 'flex';
@@ -7773,6 +7806,142 @@ async function sendPicksReminder() {
   }
 }
 
+// ── Admin: Team ATS Records ──
+const ATS_TEAMS = ['ARI','ATL','BAL','BUF','CAR','CHI','CIN','CLE','DAL','DEN','DET','GB','HOU','IND','JAX','KC',
+  'LAC','LAR','LV','MIA','MIN','NE','NO','NYG','NYJ','PHI','PIT','SF','SEA','TB','TEN','WSH'];
+
+function atsCanon(a) {
+  a = (a || '').toUpperCase();
+  return ({ WAS: 'WSH', JAC: 'JAX', LA: 'LAR', OAK: 'LV' })[a] || a;
+}
+
+// Returns { away: n, home: n } (negative = favorite) or null if the line can't be read
+function atsParseLine(odds, away, home) {
+  const o = (odds || '').trim();
+  if (!o) return null;
+  const u = o.toUpperCase();
+  if (u === 'EVEN' || u === 'PK' || u === 'PICK' || u === 'PICK EM') return { away: 0, home: 0 };
+  const parts = o.split(/\s+/);
+  const num = parseFloat(parts[parts.length - 1]);
+  if (isNaN(num)) return null;
+  const t = atsCanon(parts[0]);
+  if (t === atsCanon(away)) return { away: num, home: -num };
+  if (t === atsCanon(home)) return { home: num, away: -num };
+  return null;
+}
+
+// Per-team cover results for one finished week: { ABBR: {w,l,p} }
+function atsComputeWeek(games, scoresMap) {
+  const out = {};
+  function add(t, key) { (out[t] = out[t] || { w: 0, l: 0, p: 0 })[key]++; }
+  (games || []).forEach(function(g) {
+    const away = atsCanon(g.away), home = atsCanon(g.home);
+    const line = atsParseLine(g.odds, away, home);
+    const game = scoresMap[away] || scoresMap[home];
+    if (!line || !game || !game.isFinal) return;
+    const gHome = atsCanon(game.homeAbbr), gAway = atsCanon(game.awayAbbr);
+    let awayMargin;
+    if (gAway === away && gHome === home) awayMargin = game.awayScore - game.homeScore;
+    else if (gAway === home && gHome === away) awayMargin = game.homeScore - game.awayScore;
+    else return;
+    [[away, awayMargin + line.away], [home, -awayMargin + line.home]].forEach(function(pair) {
+      add(pair[0], pair[1] > 0 ? 'w' : pair[1] < 0 ? 'l' : 'p');
+    });
+  });
+  return out;
+}
+
+async function loadAtsCard() {
+  const bodyEl   = document.getElementById('atsRecordsBody');
+  const statusEl = document.getElementById('atsRecordsStatus');
+  if (!bodyEl) return;
+  statusEl.textContent = 'Loading…';
+  statusEl.className = 'admin-status';
+
+  try {
+    let cache = (window.fbGetAtsRecords ? await window.fbGetAtsRecords() : null) || { teams: {}, weeksCounted: [] };
+    const counted = new Set(cache.weeksCounted || []);
+
+    const active = window.fbGetSpreadsWeek ? await window.fbGetSpreadsWeek() : null;
+    const maxWeek = Math.min(18, parseInt(active) || 18);
+    const todo = [];
+    for (let w = 1; w <= maxWeek; w++) { if (!counted.has(String(w))) todo.push(w); }
+
+    if (todo.length) {
+      statusEl.textContent = 'Updating ' + todo.length + ' week' + (todo.length !== 1 ? 's' : '') + '…';
+      const weekResults = {}, skipped = [];
+      await Promise.all(todo.map(async function(w) {
+        const saved = await window.fbGetSpreadData(String(w));
+        if (!saved || !saved.games || !saved.games.length) {
+          if (w < maxWeek) skipped.push(String(w)); // no spreads were ever saved for a past week
+          return;
+        }
+        const scores = await fetchESPNScoresMap(String(w));
+        if (!isWeekFullyFinal(scores)) return; // still in progress: count it later
+        weekResults[String(w)] = atsComputeWeek(saved.games, scores);
+      }));
+      if (Object.keys(weekResults).length || skipped.length) {
+        cache = await window.fbMergeAtsWeeks(weekResults, skipped);
+      }
+    }
+
+    const rows = ATS_TEAMS.map(function(t) {
+      const r = (cache.teams || {})[t] || { w: 0, l: 0, p: 0 };
+      const dec = r.w + r.l;
+      return { t: t, w: r.w, l: r.l, p: r.p, pct: dec ? (r.w / dec) * 100 : null };
+    }).sort(function(a, b) {
+      if (a.pct === null && b.pct === null) return a.t.localeCompare(b.t);
+      if (a.pct === null) return 1;
+      if (b.pct === null) return -1;
+      if (b.pct !== a.pct) return b.pct - a.pct;
+      return (b.w + b.l) - (a.w + a.l) || a.t.localeCompare(b.t);
+    });
+
+    let html = '<div style="overflow-x:auto;"><table style="width:100%;border-collapse:collapse;font-size:15px;">' +
+      '<thead><tr style="color:var(--muted);font-size:12px;letter-spacing:0.1em;text-transform:uppercase;text-align:left;">' +
+      '<th style="padding:6px 8px;">#</th><th style="padding:6px 8px;">Team</th>' +
+      '<th style="padding:6px 8px;text-align:center;">ATS</th><th style="padding:6px 8px;text-align:right;">Cover %</th></tr></thead><tbody>';
+    rows.forEach(function(r, i) {
+      const rec = r.w + '-' + r.l + (r.p ? '-' + r.p : '');
+      const color = r.pct === null ? 'var(--muted)' : r.pct >= 60 ? '#4caf7d' : r.pct <= 40 ? '#e05555' : 'var(--text)';
+      const logo = getTeamLogo(r.t);
+      html += '<tr style="border-top:1px solid rgba(255,255,255,0.06);">' +
+        '<td style="padding:8px;color:var(--muted);">' + (i + 1) + '</td>' +
+        '<td style="padding:8px;"><span style="display:inline-flex;align-items:center;gap:8px;">' +
+          (logo ? '<img src="' + logo + '" alt="" style="width:24px;height:24px;object-fit:contain;">' : '') +
+          '<strong>' + r.t + '</strong></span></td>' +
+        '<td style="padding:8px;text-align:center;">' + (r.w + r.l + r.p ? rec : '—') + '</td>' +
+        '<td style="padding:8px;text-align:right;font-weight:700;color:' + color + ';">' + (r.pct === null ? '—' : r.pct.toFixed(0) + '%') + '</td></tr>';
+    });
+    html += '</tbody></table></div>';
+
+    const weeks = (cache.weeksCounted || []).map(Number).filter(function(n) { return !isNaN(n); }).sort(function(a, b) { return a - b; });
+    html += '<div style="font-size:12px;color:var(--muted);margin-top:10px;letter-spacing:0.04em;">' +
+      (weeks.length ? 'Weeks included: ' + weeks.join(', ') : 'No finished weeks counted yet.') +
+      ' · Pushes are not counted in cover %.</div>';
+    bodyEl.innerHTML = html;
+    statusEl.textContent = '';
+  } catch(e) {
+    console.error('loadAtsCard error:', e);
+    statusEl.textContent = '❌ Failed to load ATS records: ' + e.message;
+    statusEl.className = 'admin-status error';
+  }
+}
+
+async function rebuildAtsRecords() {
+  if (!confirm('Recalculate every team\'s ATS record from scratch? Use this after editing a past week\'s spreads.')) return;
+  const statusEl = document.getElementById('atsRecordsStatus');
+  statusEl.textContent = 'Rebuilding…';
+  statusEl.className = 'admin-status';
+  try {
+    await window.fbResetAtsRecords();
+    await loadAtsCard();
+  } catch(e) {
+    statusEl.textContent = '❌ ' + e.message;
+    statusEl.className = 'admin-status error';
+  }
+}
+
 // ── Admin: Pending Requests ──
 // ── Admin: Missing Picks ──
 async function loadMissingPicks() {
@@ -10338,6 +10507,16 @@ document.addEventListener('keydown', function(e) {
         </div>
         <div class="admin-status" id="recapStatus"></div>
       </div>
+    </div>
+
+    <div class="admin-card" style="margin-top:20px;">
+      <div class="admin-card-title">🎯 Team ATS Records</div>
+      <p class="admin-card-desc">Each team's season record against the spread, using the spreads saved each week. Finished weeks are added once and cached in Firebase.</p>
+      <div id="atsRecordsBody"></div>
+      <div style="margin-top:14px;">
+        <button class="btn-submit" onclick="rebuildAtsRecords()" style="min-width:160px;background:linear-gradient(135deg,#4a6fa8,#2e4d7a);">🔄 Rebuild</button>
+      </div>
+      <div class="admin-status" id="atsRecordsStatus"></div>
     </div>
 
     <div class="admin-card" style="margin-top:20px;">
